@@ -17,6 +17,7 @@ limitations under the License.
 package huaweicloud
 
 import (
+	"errors"
 	"fmt"
 	"math/rand"
 	"strconv"
@@ -304,7 +305,7 @@ func listScalingInstancesPaged(groupID string, fn listScalingInstancesFunc) ([]h
 			scalingGroupInstances = append(scalingGroupInstances, inst)
 			newInPage++
 		}
-		
+
 		// Only an empty page ends pagination. A page shorter than the requested
 		// Limit is not treated as the last page: the AS service may cap Limit
 		// below the value we ask for, and breaking there would silently truncate
@@ -403,7 +404,7 @@ func (csm *cloudServiceManager) ListScalingGroups() ([]AutoScalingGroup, error) 
 	for startNumber := int32(0); startNumber < pageLimit*1000; {
 		opts := &huaweicloudsdkasmodel.ListScalingGroupsRequest{
 			StartNumber: &startNumber,
-			Limit: &pageLimit,
+			Limit:       &pageLimit,
 		}
 		response, err := asClient.ListScalingGroups(opts)
 		if err != nil {
@@ -463,14 +464,14 @@ func (csm *cloudServiceManager) transformInstanceState(lifeCycleState huaweiclou
 	case healthStatusEnum.ERROR:
 		instanceStatus.ErrorInfo = &cloudprovider.InstanceErrorInfo{
 			ErrorClass:   cloudprovider.OtherErrorClass,
-			ErrorCode: "healthStatusError",
+			ErrorCode:    "healthStatusError",
 			ErrorMessage: fmt.Sprintf("%v", healthStatus),
 		}
 		return instanceStatus
 	default:
 		instanceStatus.ErrorInfo = &cloudprovider.InstanceErrorInfo{
 			ErrorClass:   cloudprovider.OtherErrorClass,
-			ErrorCode: "invalidHealthState",
+			ErrorCode:    "invalidHealthState",
 			ErrorMessage: fmt.Sprintf("invalid instance health state: %v", healthStatus),
 		}
 		return instanceStatus
@@ -600,18 +601,61 @@ func (csm *cloudServiceManager) getScalingGroupConfigByID(groupID, configID stri
 	return response.ScalingConfiguration, nil
 }
 
-func (csm *cloudServiceManager) listFlavors(az string) (*[]huaweicloudsdkecsmodel.Flavor, error) {
-	ecsClient := csm.getECSClientFunc()
-	opts := &huaweicloudsdkecsmodel.ListFlavorsRequest{
-		AvailabilityZone: &az,
-	}
-	response, err := ecsClient.ListFlavors(opts)
-	if err != nil {
-		klog.Errorf("failed to list flavors. availability zone: %s", az)
-		return nil, err
-	}
+// errFlavorNotFound reports that no flavor referenced by a scaling group exists
+// in the availability zone being checked.
+var errFlavorNotFound = errors.New("flavor not found")
 
-	return response.Flavors, nil
+// listFlavorsFunc is the ListFlavors call used by the flavor lookup. It is a
+// function type so the lookup can be exercised without an ECS client.
+type listFlavorsFunc func(opts *huaweicloudsdkecsmodel.ListFlavorsRequest) (*huaweicloudsdkecsmodel.ListFlavorsResponse, error)
+
+// getFlavorFrom returns the first flavor of flavorRef that the availability
+// zone offers. flavorRef is a comma separated list when the scaling
+// configuration uses multiple flavors; that order is the scale-up priority the
+// AS service applies (multi_flavor_priority_policy PICK_FIRST), so candidates
+// are tried in list order instead of relying on the order of the ListFlavors
+// response.
+func getFlavorFrom(flavorRef, az string, fn listFlavorsFunc) (*huaweicloudsdkecsmodel.Flavor, error) {
+	var lastErr error
+	for _, candidate := range strings.Split(flavorRef, ",") {
+		flavorID := strings.TrimSpace(candidate)
+		if flavorID == "" {
+			continue
+		}
+
+		response, err := fn(&huaweicloudsdkecsmodel.ListFlavorsRequest{
+			AvailabilityZone: &az,
+			FlavorId:         &flavorID,
+		})
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if response == nil || response.Flavors == nil {
+			continue
+		}
+		for _, flavor := range *response.Flavors {
+			// The API is expected to filter by flavor_id already, but some
+			// regions ignore the filter; only accept an exact match.
+			if flavor.Id != flavorID && flavor.Name != flavorID {
+				continue
+			}
+			matched := flavor
+			return &matched, nil
+		}
+	}
+	if lastErr != nil {
+		return nil, fmt.Errorf("failed to get flavor %q in availability zone %s: %v", flavorRef, az, lastErr)
+	}
+	return nil, fmt.Errorf("%w: %q in availability zone %s", errFlavorNotFound, flavorRef, az)
+}
+
+func (csm *cloudServiceManager) getFlavor(flavorRef, az string) (*huaweicloudsdkecsmodel.Flavor, error) {
+	ecsClient := csm.getECSClientFunc()
+	if ecsClient == nil {
+		return nil, fmt.Errorf("failed to get flavor due to can not get ecs client")
+	}
+	return getFlavorFrom(flavorRef, az, ecsClient.ListFlavors)
 }
 
 func (csm *cloudServiceManager) getAsgTemplate(groupID string) (*asgTemplate, error) {
@@ -626,37 +670,41 @@ func (csm *cloudServiceManager) getAsgTemplate(groupID string) (*asgTemplate, er
 		klog.Errorf("failed to get scaling group config by id:%s", *sg.ScalingConfigurationId)
 		return nil, err
 	}
+
+	if configuration.InstanceConfig == nil || configuration.InstanceConfig.FlavorRef == nil {
+		return nil, fmt.Errorf("scaling configuration of group %s has no flavor reference", groupID)
+	}
+
 	tags, err := csm.listScalingTagsByID(groupID)
 	if err != nil {
 		klog.Errorf("failed to list scaling tags by id:%s", groupID)
 		return nil, err
 	}
+
+	flavorRef := *configuration.InstanceConfig.FlavorRef
 	for _, az := range *sg.AvailableZones {
-		flavors, err := csm.listFlavors(az)
+		flavor, err := csm.getFlavor(flavorRef, az)
 		if err != nil {
-			klog.Errorf("failed to list flavors, available zone is: %s, error: %v", az, err)
+			if errors.Is(err, errFlavorNotFound) {
+				klog.V(2).Infof("no matching flavor %s in AZ %s, trying next AZ", flavorRef, az)
+				continue
+			}
+			klog.Errorf("failed to get flavor %s in AZ %s: %v", flavorRef, az, err)
 			return nil, err
 		}
 
-		for _, flavor := range *flavors {
-			// FlavorRef is in format like: c7.4xlarge.2,c7.4xlarge.4,c7.6xlarge.2
-			if !strings.Contains(*configuration.InstanceConfig.FlavorRef, flavor.Name) {
-				continue
-			}
-
-			vcpus, _ := strconv.ParseInt(flavor.Vcpus, 10, 64)
-			return &asgTemplate{
-				name: flavor.Name,
-				vcpu: vcpus,
-				ram:  int64(flavor.Ram),
-				zone: az,
-				tags: tags,
-			}, nil
-		}
+		vcpus, _ := strconv.ParseInt(flavor.Vcpus, 10, 64)
+		return &asgTemplate{
+			name: flavor.Name,
+			vcpu: vcpus,
+			ram:  int64(flavor.Ram),
+			zone: az,
+			tags: tags,
+		}, nil
 	}
-	return nil, fmt.Errorf("no available instance flavor:%s found in as group:%s", *configuration.InstanceConfig.FlavorRef, groupID)
-}
 
+	return nil, fmt.Errorf("no available instance flavor:%s found in as group:%s", flavorRef, groupID)
+}
 func (csm *cloudServiceManager) buildNodeFromTemplate(asgName string, template *asgTemplate) (*apiv1.Node, error) {
 	node := apiv1.Node{}
 	nodeName := fmt.Sprintf("%s-asg-%d", asgName, rand.Int63())
